@@ -7,31 +7,60 @@ const here = dirname(fileURLToPath(import.meta.url));
 const dbPath = resolve(here, process.env.DB_PATH || './data/todo.db');
 mkdirSync(dirname(dbPath), { recursive: true });
 
-const db = new DatabaseSync(dbPath);
+export const db = new DatabaseSync(dbPath);
 db.exec(readFileSync(resolve(here, 'schema.sql'), 'utf8'));
+
+// 로그인 도입 전에 만든 DB(assignees.user_id 없음)를 위한 이전 처리
+if (!db.prepare('PRAGMA table_info(assignees)').all().some((c) => c.name === 'user_id')) {
+  db.exec('ALTER TABLE assignees ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_assignees_user_id ON assignees(user_id)');
 
 const now = () => new Date().toISOString();
 
+// ---- 사용자 ----
+export const users = {
+  getByUsername: (username) =>
+    db.prepare('SELECT id, username, password_hash FROM users WHERE username = ?').get(username),
+  // 화면·권한 확인에 쓰는 "내 정보": 사용자 + 연결된 담당자 프로필
+  me: (id) =>
+    db
+      .prepare(
+        `SELECT u.id, u.username, a.id AS assignee_id, a.color
+         FROM users u JOIN assignees a ON a.user_id = u.id WHERE u.id = ?`
+      )
+      .get(id),
+  // 사용자와 담당자 프로필을 한 번에 만든다(둘 다 성공하거나 둘 다 취소).
+  register: (username, passwordHash, color) => {
+    db.exec('BEGIN');
+    try {
+      const u = db
+        .prepare('INSERT INTO users (username, password_hash, created_at) VALUES (?, ?, ?)')
+        .run(username, passwordHash, now());
+      const userId = Number(u.lastInsertRowid);
+      db.prepare('INSERT INTO assignees (name, color, user_id) VALUES (?, ?, ?)').run(username, color, userId);
+      db.exec('COMMIT');
+      return userId;
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  },
+  count: () => db.prepare('SELECT COUNT(*) AS n FROM users').get().n,
+};
+
 // ---- 담당자 ----
 export const assignees = {
-  list: () => db.prepare('SELECT id, name, color FROM assignees ORDER BY id').all(),
-  get: (id) => db.prepare('SELECT id, name, color FROM assignees WHERE id = ?').get(id),
-  create: (name, color) => {
-    const r = db.prepare('INSERT INTO assignees (name, color) VALUES (?, ?)').run(name, color);
-    return assignees.get(Number(r.lastInsertRowid));
-  },
-  update: (id, name, color) => {
-    db.prepare('UPDATE assignees SET name = ?, color = ? WHERE id = ?').run(name, color, id);
-    return assignees.get(id);
-  },
-  remove: (id) => db.prepare('DELETE FROM assignees WHERE id = ?').run(id).changes > 0,
+  list: () => db.prepare('SELECT id, name, color, user_id FROM assignees ORDER BY id').all(),
+  get: (id) => db.prepare('SELECT id, name, color, user_id FROM assignees WHERE id = ?').get(id),
+  setColor: (id, color) => db.prepare('UPDATE assignees SET color = ? WHERE id = ?').run(color, id),
 };
 
 // ---- 할 일 ----
 const SELECT_TODO = `
   SELECT t.id, t.title, t.done, t.due_date, t.assignee_id, t.position,
          t.created_at, t.updated_at,
-         a.name AS assignee_name, a.color AS assignee_color
+         a.name AS assignee_name, a.color AS assignee_color, a.user_id AS assignee_user_id
   FROM todos t LEFT JOIN assignees a ON a.id = t.assignee_id`;
 
 const escapeLike = (s) => s.replace(/[\\%_]/g, (c) => '\\' + c);

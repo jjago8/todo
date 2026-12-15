@@ -1,11 +1,25 @@
 import 'dotenv/config';
 import express from 'express';
+import session from 'express-session';
+import passport from 'passport';
+import { Strategy as LocalStrategy } from 'passport-local';
+import bcrypt from 'bcryptjs';
+import { rateLimit } from 'express-rate-limit';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assignees, todos } from './db.js';
+import { db, users, assignees, todos } from './db.js';
+import { createSqliteStore } from './sessionStore.js';
+
+const isProd = process.env.NODE_ENV === 'production';
+
+if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+  console.error('SESSION_SECRET이 없거나 너무 짧습니다. server/.env에 32자 이상 무작위 문자열을 설정하세요.');
+  process.exit(1);
+}
 
 const app = express();
+app.disable('x-powered-by');
 app.use(express.json());
 
 class HttpError extends Error {
@@ -18,6 +32,8 @@ class HttpError extends Error {
 // ---- 입력 검증 ----
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const USERNAME_RE = /^[가-힣A-Za-z0-9_]{2,20}$/;
+const PALETTE = ['#ff6b6b', '#4dabf7', '#51cf66', '#fcc419', '#9775fa', '#ff922b', '#20c997', '#f06595'];
 
 function parseId(value) {
   const id = Number(value);
@@ -51,13 +67,6 @@ function cleanAssigneeId(value) {
   return id;
 }
 
-function cleanName(value) {
-  if (typeof value !== 'string' || !value.trim()) throw new HttpError(400, '이름을 입력하세요.');
-  const name = value.trim();
-  if (name.length > 30) throw new HttpError(400, '이름은 30자 이하여야 합니다.');
-  return name;
-}
-
 function cleanColor(value) {
   if (typeof value !== 'string' || !COLOR_RE.test(value)) {
     throw new HttpError(400, '색상은 #RRGGBB 형식이어야 합니다.');
@@ -65,45 +74,157 @@ function cleanColor(value) {
   return value.toLowerCase();
 }
 
+function cleanUsername(value) {
+  if (typeof value !== 'string' || !USERNAME_RE.test(value.trim())) {
+    throw new HttpError(400, '아이디는 2~20자의 한글, 영문, 숫자, _ 만 쓸 수 있습니다.');
+  }
+  return value.trim();
+}
+
+function cleanPassword(value) {
+  if (typeof value !== 'string' || value.length < 8) {
+    throw new HttpError(400, '비밀번호는 8자 이상이어야 합니다.');
+  }
+  // bcrypt는 앞 72바이트만 사용하므로 그 이상은 받지 않는다.
+  if (Buffer.byteLength(value, 'utf8') > 72) {
+    throw new HttpError(400, '비밀번호가 너무 깁니다. (최대 72바이트, 한글은 약 24자)');
+  }
+  return value;
+}
+
 const isUniqueError = (e) => /UNIQUE/i.test(String(e?.message));
+
+// ---- 세션 + 로그인(Passport) ----
+app.use(
+  session({
+    name: 'todo.sid',
+    secret: process.env.SESSION_SECRET,
+    store: createSqliteStore(db),
+    resave: false,
+    saveUninitialized: false,
+    cookie: {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isProd,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    },
+  })
+);
+app.use(passport.initialize());
+app.use(passport.session());
+
+// 없는 아이디에도 같은 시간만큼 해시 비교를 해서, 응답 시간으로 아이디 존재 여부를 알 수 없게 한다.
+const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
+
+passport.use(
+  new LocalStrategy(async (username, password, done) => {
+    try {
+      const user = users.getByUsername(username);
+      const ok = await bcrypt.compare(password, user ? user.password_hash : DUMMY_HASH);
+      done(null, user && ok ? user : false);
+    } catch (e) {
+      done(e);
+    }
+  })
+);
+passport.serializeUser((user, done) => done(null, user.id));
+passport.deserializeUser((id, done) => {
+  try {
+    done(null, users.me(id) || false);
+  } catch (e) {
+    done(e);
+  }
+});
+
+const authLimiter = (limit, windowMs) =>
+  rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { error: '시도가 너무 많습니다. 잠시 후 다시 시도하세요.' },
+  });
+
+const requireAuth = (req, res, next) => {
+  if (!req.isAuthenticated()) return res.status(401).json({ error: '로그인이 필요합니다.' });
+  next();
+};
+
+app.post('/api/auth/register', authLimiter(10, 60 * 60 * 1000), async (req, res, next) => {
+  try {
+    const username = cleanUsername(req.body?.username);
+    const password = cleanPassword(req.body?.password);
+    const color =
+      req.body?.color === undefined ? PALETTE[users.count() % PALETTE.length] : cleanColor(req.body.color);
+    const hash = await bcrypt.hash(password, 12);
+    let userId;
+    try {
+      userId = users.register(username, hash, color);
+    } catch (e) {
+      if (isUniqueError(e)) throw new HttpError(409, '이미 사용 중인 아이디입니다.');
+      throw e;
+    }
+    req.login({ id: userId }, (err) => {
+      if (err) return next(err);
+      res.status(201).json(users.me(userId));
+    });
+  } catch (e) {
+    next(e);
+  }
+});
+
+app.post('/api/auth/login', authLimiter(20, 15 * 60 * 1000), (req, res, next) => {
+  if (typeof req.body?.username !== 'string' || typeof req.body?.password !== 'string') {
+    return res.status(400).json({ error: '아이디와 비밀번호를 입력하세요.' });
+  }
+  passport.authenticate('local', (err, user) => {
+    if (err) return next(err);
+    if (!user) return res.status(401).json({ error: '아이디 또는 비밀번호가 올바르지 않습니다.' });
+    req.login(user, (loginErr) => {
+      if (loginErr) return next(loginErr);
+      res.json(users.me(user.id));
+    });
+  })(req, res, next);
+});
+
+app.post('/api/auth/logout', (req, res, next) => {
+  req.logout((err) => {
+    if (err) return next(err);
+    req.session.destroy(() => {
+      res.clearCookie('todo.sid');
+      res.status(204).end();
+    });
+  });
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => {
+  res.json(req.user);
+});
+
+// 이 아래 API는 모두 로그인이 필요하다.
+app.use('/api/assignees', requireAuth);
+app.use('/api/todos', requireAuth);
 
 // ---- 담당자 API ----
 app.get('/api/assignees', (req, res) => {
   res.json(assignees.list());
 });
 
-app.post('/api/assignees', (req, res) => {
-  const name = cleanName(req.body?.name);
+// 내 담당자 색상만 바꿀 수 있다.
+app.patch('/api/assignees/me', (req, res) => {
   const color = cleanColor(req.body?.color);
-  try {
-    res.status(201).json(assignees.create(name, color));
-  } catch (e) {
-    if (isUniqueError(e)) throw new HttpError(409, '이미 있는 담당자 이름입니다.');
-    throw e;
-  }
-});
-
-app.patch('/api/assignees/:id', (req, res) => {
-  const id = parseId(req.params.id);
-  const current = assignees.get(id);
-  if (!current) throw new HttpError(404, '담당자를 찾을 수 없습니다.');
-  const name = 'name' in (req.body ?? {}) ? cleanName(req.body.name) : current.name;
-  const color = 'color' in (req.body ?? {}) ? cleanColor(req.body.color) : current.color;
-  try {
-    res.json(assignees.update(id, name, color));
-  } catch (e) {
-    if (isUniqueError(e)) throw new HttpError(409, '이미 있는 담당자 이름입니다.');
-    throw e;
-  }
-});
-
-app.delete('/api/assignees/:id', (req, res) => {
-  const id = parseId(req.params.id);
-  if (!assignees.remove(id)) throw new HttpError(404, '담당자를 찾을 수 없습니다.');
-  res.status(204).end();
+  assignees.setColor(req.user.assignee_id, color);
+  res.json(assignees.get(req.user.assignee_id));
 });
 
 // ---- 할 일 API ----
+// 권한 규칙
+//  - 목록 보기: 로그인한 누구나
+//  - 수정·완료·삭제·담당자 변경: 내가 맡은 할 일만
+//  - 담당자가 없거나 주인 없는 담당자의 할 일: "내가 맡기"(assignee_id를 나로 설정)만 가능
+const ownsTodo = (req, todo) => todo.assignee_user_id === req.user.id;
+const isClaimable = (todo) => todo.assignee_user_id === null || todo.assignee_user_id === undefined;
+
 app.get('/api/todos', (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   let assignee = typeof req.query.assignee === 'string' ? req.query.assignee : '';
@@ -113,20 +234,26 @@ app.get('/api/todos', (req, res) => {
 
 app.post('/api/todos', (req, res) => {
   const body = req.body ?? {};
+  // 담당자를 안 보내면 나로 정한다. 다른 사람을 지정하면 그 사람에게 맡기는 것이다.
+  const assignee_id = 'assignee_id' in body ? cleanAssigneeId(body.assignee_id) : req.user.assignee_id;
   const created = todos.create({
     title: cleanTitle(body.title),
     due_date: cleanDate(body.due_date),
-    assignee_id: cleanAssigneeId(body.assignee_id),
+    assignee_id,
   });
   res.status(201).json(created);
 });
 
 // 정렬 순서 저장: 전체 id 목록을 새 순서대로 받는다. (:id 라우트보다 먼저 선언)
+// 끌어서 옮긴 항목(movedId)이 내 것일 때만 허용한다.
 app.put('/api/todos/reorder', (req, res) => {
-  const ids = req.body?.ids;
+  const { ids, movedId } = req.body ?? {};
   if (!Array.isArray(ids) || !ids.every((v) => Number.isInteger(v))) {
     throw new HttpError(400, 'ids는 정수 배열이어야 합니다.');
   }
+  const moved = Number.isInteger(movedId) ? todos.get(movedId) : null;
+  if (!moved) throw new HttpError(400, '옮긴 할 일을 알 수 없습니다.');
+  if (!ownsTodo(req, moved)) throw new HttpError(403, '내가 맡은 할 일만 옮길 수 있습니다.');
   const existing = todos.allIds();
   const sameSet =
     ids.length === existing.length &&
@@ -140,6 +267,22 @@ app.put('/api/todos/reorder', (req, res) => {
 app.patch('/api/todos/:id', (req, res) => {
   const id = parseId(req.params.id);
   const body = req.body ?? {};
+  const current = todos.get(id);
+  if (!current) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
+
+  if (!ownsTodo(req, current)) {
+    const keys = Object.keys(body);
+    const claiming = keys.length === 1 && keys[0] === 'assignee_id' && body.assignee_id === req.user.assignee_id;
+    if (!(isClaimable(current) && claiming)) {
+      throw new HttpError(
+        403,
+        isClaimable(current)
+          ? '담당자가 없는 할 일은 "내가 맡기"만 할 수 있습니다.'
+          : '다른 사람이 맡은 할 일은 수정할 수 없습니다.'
+      );
+    }
+  }
+
   const fields = {};
   if ('title' in body) fields.title = cleanTitle(body.title);
   if ('done' in body) {
@@ -148,14 +291,15 @@ app.patch('/api/todos/:id', (req, res) => {
   }
   if ('due_date' in body) fields.due_date = cleanDate(body.due_date);
   if ('assignee_id' in body) fields.assignee_id = cleanAssigneeId(body.assignee_id);
-  const updated = todos.update(id, fields);
-  if (!updated) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
-  res.json(updated);
+  res.json(todos.update(id, fields));
 });
 
 app.delete('/api/todos/:id', (req, res) => {
   const id = parseId(req.params.id);
-  if (!todos.remove(id)) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
+  const current = todos.get(id);
+  if (!current) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
+  if (!ownsTodo(req, current)) throw new HttpError(403, '내가 맡은 할 일만 삭제할 수 있습니다.');
+  todos.remove(id);
   res.status(204).end();
 });
 

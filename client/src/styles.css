@@ -93,3 +93,24 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .mini { max-width: 120px; font-size: 13px; padding: 4px 6px; }
 .icon { padding: 4px 8px; border: 0; background: none; color: var(--muted); }
 .icon:hover { color: var(--danger); }
+
+/* 로그인 */
+.top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; }
+.top h1 { margin: 0; }
+.who { display: flex; align-items: center; gap: 10px; }
+.auth { max-width: 380px; }
+.tabs { display: flex; gap: 4px; margin-bottom: 16px; }
+.tabs button { flex: 1; }
+.tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.auth-form { display: flex; flex-direction: column; gap: 12px; }
+.auth-form label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; }
+.auth-form .error { margin: 0; }
+.my-color { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--muted); }
+.my-color input[type='color'] { width: 40px; height: 32px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+.assignees { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.assignees .chips { margin-bottom: 0; }
+
+/* 내 것이 아닌 할 일 */
+.todo.locked { opacity: 0.8; }
+.todo.locked .title { color: var(--muted); }
+.claim { padding: 4px 10px; font-size: 13px; border-color: var(--accent); color: var(--accent); }

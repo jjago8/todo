@@ -9,7 +9,13 @@ Node.js 22.5 이상이 필요하다(개발 환경 v26). 처음 한 번만 실행
 npm run install:all
 ```
 
-`server/.env`가 없으면 `server/.env.example`을 복사해서 만든다.
+`server/.env`가 없으면 `server/.env.example`을 복사해서 만들고, `SESSION_SECRET`을 무작위 값으로 바꾼다(32자 미만이면 서버가 시작하지 않는다).
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(48).toString('hex'))"
+```
+
+처음 접속하면 회원가입 화면이 나온다. 가입하면 같은 이름의 담당자가 생기고, 내가 맡은 할 일만 수정할 수 있다.
 
 ## 실행
 ```powershell
