@@ -17,7 +17,7 @@ import { api } from './api.js';
 import TodoItem from './TodoItem.jsx';
 import AssigneePanel from './AssigneePanel.jsx';
 
-export default function Board({ me, onLogout, onMeChange }) {
+export default function Board({ me, onLogout }) {
   const [todos, setTodos] = useState([]);
   const [assignees, setAssignees] = useState([]);
   const [query, setQuery] = useState('');
@@ -26,7 +26,7 @@ export default function Board({ me, onLogout, onMeChange }) {
   const [loaded, setLoaded] = useState(false);
 
   const [title, setTitle] = useState('');
-  const [newAssignee, setNewAssignee] = useState(String(me.assignee_id));
+  const [newAssignee, setNewAssignee] = useState('');
   const [newDue, setNewDue] = useState('');
 
   const reqId = useRef(0);
@@ -99,10 +99,17 @@ export default function Board({ me, onLogout, onMeChange }) {
       setTodos((list) => list.filter((t) => t.id !== id));
     });
 
-  const changeMyColor = (color) =>
+  const addAssignee = (name, color) =>
     run(async () => {
-      await api.updateMyColor(color);
-      onMeChange({ ...me, color });
+      await api.createAssignee({ name, color });
+      await loadAssignees();
+    });
+
+  const deleteAssignee = (id) =>
+    run(async () => {
+      await api.deleteAssignee(id);
+      if (filter === String(id)) setFilter('');
+      if (newAssignee === String(id)) setNewAssignee('');
       await Promise.all([loadAssignees(), loadTodos()]);
     });
 
@@ -115,15 +122,11 @@ export default function Board({ me, onLogout, onMeChange }) {
     if (!over || active.id === over.id) return;
     const oldIndex = todos.findIndex((t) => t.id === active.id);
     const newIndex = todos.findIndex((t) => t.id === over.id);
-    if (todos[oldIndex]?.assignee_user_id !== me.id) return; // 내 할 일만 옮길 수 있다
     const next = arrayMove(todos, oldIndex, newIndex);
     setTodos(next);
     run(async () => {
       try {
-        await api.reorder(
-          next.map((t) => t.id),
-          active.id
-        );
+        await api.reorder(next.map((t) => t.id));
       } catch (e) {
         await loadTodos();
         throw e;
@@ -136,9 +139,8 @@ export default function Board({ me, onLogout, onMeChange }) {
       <header className="top">
         <h1>할 일</h1>
         <div className="who">
-          <span className="badge assignee" style={{ '--c': me.color }}>
-            <i className="dot" />
-            {me.username}
+          <span className="muted" title="로그인한 계정">
+            {me.email}
           </span>
           <button type="button" onClick={onLogout}>
             로그아웃
@@ -159,7 +161,7 @@ export default function Board({ me, onLogout, onMeChange }) {
           <option value="">담당자 없음</option>
           {assignees.map((a) => (
             <option key={a.id} value={a.id}>
-              {a.id === me.assignee_id ? `${a.name} (나)` : a.name}
+              {a.name}
             </option>
           ))}
         </select>
@@ -169,7 +171,7 @@ export default function Board({ me, onLogout, onMeChange }) {
         </button>
       </form>
 
-      <AssigneePanel assignees={assignees} me={me} onColorChange={changeMyColor} />
+      <AssigneePanel assignees={assignees} onAdd={addAssignee} onDelete={deleteAssignee} />
 
       <div className="toolbar">
         <input
@@ -182,15 +184,12 @@ export default function Board({ me, onLogout, onMeChange }) {
         />
         <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="담당자 필터">
           <option value="">전체 담당자</option>
-          <option value={String(me.assignee_id)}>내 할 일</option>
           <option value="none">담당자 없음</option>
-          {assignees
-            .filter((a) => a.id !== me.assignee_id)
-            .map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
+          {assignees.map((a) => (
+            <option key={a.id} value={a.id}>
+              {a.name}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -215,7 +214,6 @@ export default function Board({ me, onLogout, onMeChange }) {
                 <TodoItem
                   key={t.id}
                   todo={t}
-                  me={me}
                   assignees={assignees}
                   dragDisabled={searching}
                   onUpdate={updateTodo}

@@ -4,6 +4,7 @@ export const onUnauthorized = (fn) => {
   unauthorizedHandler = fn;
 };
 
+// 화면은 백엔드 API(/api)에만 요청한다. Supabase 주소나 키는 화면 코드에 없다.
 async function request(method, url, body, { silent401 = false } = {}) {
   const res = await fetch(url, {
     method,
@@ -18,12 +19,10 @@ async function request(method, url, body, { silent401 = false } = {}) {
 }
 
 export const api = {
-  // 로그인
+  // 로그인 (Supabase Auth를 백엔드가 대신 호출한다)
   me: () => request('GET', '/api/auth/me', undefined, { silent401: true }),
-  login: (username, password) =>
-    request('POST', '/api/auth/login', { username, password }, { silent401: true }),
-  register: (username, password) =>
-    request('POST', '/api/auth/register', { username, password }, { silent401: true }),
+  login: (email, password) => request('POST', '/api/auth/login', { email, password }, { silent401: true }),
+  register: (email, password) => request('POST', '/api/auth/register', { email, password }, { silent401: true }),
   logout: () => request('POST', '/api/auth/logout'),
 
   // 할 일
@@ -37,9 +36,10 @@ export const api = {
   createTodo: (body) => request('POST', '/api/todos', body),
   updateTodo: (id, body) => request('PATCH', `/api/todos/${id}`, body),
   deleteTodo: (id) => request('DELETE', `/api/todos/${id}`),
-  reorder: (ids, movedId) => request('PUT', '/api/todos/reorder', { ids, movedId }),
+  reorder: (ids) => request('PUT', '/api/todos/reorder', { ids }),
 
-  // 담당자
+  // 담당자(내 것만)
   listAssignees: () => request('GET', '/api/assignees'),
-  updateMyColor: (color) => request('PATCH', '/api/assignees/me', { color }),
+  createAssignee: (body) => request('POST', '/api/assignees', body),
+  deleteAssignee: (id) => request('DELETE', `/api/assignees/${id}`),
 };

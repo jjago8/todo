@@ -1,4 +1,4 @@
-# PRD: Todo 앱
+﻿# PRD: Todo 앱
 
 ## 1. 개요
 내 컴퓨터에서 실행되는 Todo(할 일) 앱. 데이터는 클라우드 DB(Supabase 무료 플랜의 PostgreSQL)에 저장되어 앱을 껐다 켜도 유지된다.
@@ -35,98 +35,86 @@
 4. **검색**
    - 제목(및 담당자) 기준 키워드 검색, 입력 즉시 목록 필터링.
 
-### 3.3 로그인과 권한
-- **가입·로그인·로그아웃**: 아이디(2~20자: 한글·영문·숫자·`_`)와 비밀번호(8자 이상)로 가입한다. 가입하면 같은 이름의 **담당자 프로필**이 자동으로 만들어지고, 담당자 색상은 본인만 바꾼다.
-- **로그인 유지**: 세션 쿠키로 7일간 유지된다. 서버를 다시 시작해도 유지된다.
+### 3.3 로그인과 권한 (Supabase Auth + RLS)
+- **가입·로그인·로그아웃**: 이메일과 비밀번호(8자 이상)로 한다. 인증은 직접 만들지 않고 **Supabase Auth**를 쓴다. 비밀번호는 Supabase가 해시로 관리하며 우리 DB 표에는 없다.
+- **로그인 유지**: 서버가 Supabase 토큰(access/refresh)을 httpOnly 쿠키에 보관하고, 만료되면 서버가 갱신한다. 화면 JS는 토큰을 읽을 수 없다.
 - **로그인 필요**: 할 일·담당자 API는 모두 로그인한 사용자만 쓸 수 있다.
-- **수정 권한**: 할 일은 누구나 볼 수 있지만, **내가 맡은 할 일만** 수정(제목·마감일·완료·담당자 변경)·삭제·순서 이동을 할 수 있다.
-- **담당자 없는 할 일**: 담당자가 없거나 주인 없는 담당자의 할 일은 "내가 맡기"만 할 수 있고, 맡은 뒤에 내 것이 된다.
-- **맡기기**: 할 일을 만들 때 담당자를 고를 수 있고, 기본값은 나다. 다른 사람을 고르면 그 사람 할 일이 되어 이후 내가 수정할 수 없다. 내 할 일의 담당자를 다른 사람으로 바꾸는 것도 같은 방식이다.
-- 권한은 서버에서 확인한다(화면의 버튼 숨김은 편의일 뿐이다).
+- **내 것만 접근**: 할 일마다 소유 사용자(`owner_id`)를 기록하고, 로그인한 사용자는 **자기 할 일만** 조회·추가·수정·삭제·순서 변경할 수 있다. 남의 할 일은 목록에 보이지 않고, id를 알아도 "없음"으로 처리된다.
+- **RLS로 강제**: 이 규칙은 서버 코드의 `if`가 아니라 DB의 RLS 정책이 지킨다. 서버는 **로그인한 사용자의 토큰**으로 Supabase를 호출하므로 정책이 실제로 적용된다. RLS를 우회하는 `service_role`/`secret` 키로 할 일을 읽고 쓰지 않는다.
+- **담당자**: 이름·색상 이름표를 사용자마다 따로 만든다(내 할 일에만 붙일 수 있고 남에게는 보이지 않는다). 할 일을 다른 사용자에게 넘기는 기능은 "자기 할 일만 접근" 규칙과 맞지 않아 없앴다. (이전 버전의 "모두 보기·내가 맡은 것만 수정" 규칙을 대체한다.)
 
-## 4. 데이터 모델 (PostgreSQL / Supabase 기준)
-표 정의는 [server/schema.sql](server/schema.sql)이며, 서버를 시작할 때 없는 표를 자동으로 만든다. 아래 타입은 PostgreSQL 기준이다(`integer`는 자동 증가 identity, `text`, `boolean`, `date`, `timestamptz`).
-담당자(`assignees`) 1명이 할 일(`todos`) 여러 개를 맡는 1:N 관계다.
+## 4. 데이터 모델 (Supabase PostgreSQL)
+표 정의와 RLS 정책은 [supabase/schema.sql](supabase/schema.sql)이며, Supabase 대시보드 SQL Editor에서 한 번 실행한다. 서버는 DDL을 실행하지 않는다. 사용자는 Supabase Auth의 `auth.users`를 그대로 쓴다.
+담당자(`assignees`) 1명이 할 일(`todos`) 여러 개를 맡는 1:N 관계이고, 둘 다 `owner_id`로 소유 사용자에 묶인다.
 
-**users** (사용자)
+**assignees** (담당자 이름표)
 | 열 | 타입 | 설명 |
 |---|---|---|
-| `id` | INTEGER PK | 자동 증가 |
-| `username` | text UNIQUE NOT NULL | 로그인 아이디 |
-| `password_hash` | text NOT NULL | bcrypt 해시(평문 비밀번호는 저장하지 않음) |
-| `created_at` | timestamptz NOT NULL | 가입 시각 |
-
-**session** (로그인 세션, connect-pg-simple 형식): `sid` PK, `sess`(json), `expire`(만료 시각). 서버를 다시 시작해도 로그인을 유지하려고 DB에 저장한다.
-
-**보안**: 네 표 모두 RLS(행 수준 보안)를 켜고 정책은 만들지 않는다. Supabase는 `public` 표를 공개 Data API(anon 키)로 노출하므로, 이렇게 하지 않으면 `password_hash`까지 누구나 읽을 수 있다. 서버는 DB 계정으로 직접 접속하므로 영향을 받지 않는다.
-
-**assignees** (담당자 = 사용자의 프로필)
-| 열 | 타입 | 설명 |
-|---|---|---|
-| `id` | INTEGER PK | 자동 증가 |
-| `name` | text UNIQUE NOT NULL | 담당자 이름 |
-| `color` | text NOT NULL | 색상 코드(예: `#FF6B6B`) |
-| `user_id` | integer FK UNIQUE | 프로필의 주인(`users.id`). 비어 있으면 주인 없는 담당자 |
+| `id` | integer PK | 자동 증가 |
+| `owner_id` | uuid FK → `auth.users` | 소유 사용자. 기본값 `auth.uid()` |
+| `name` | text NOT NULL | 이름(1~30자), `(owner_id, name)` 유일 |
+| `color` | text NOT NULL | 색상 코드 `#RRGGBB` |
 
 **todos** (할 일)
 | 열 | 타입 | 설명 |
 |---|---|---|
-| `id` | INTEGER PK | 자동 증가 |
-| `title` | text NOT NULL | 제목 |
+| `id` | integer PK | 자동 증가 |
+| `owner_id` | uuid FK → `auth.users` | 소유 사용자. 기본값 `auth.uid()`(클라이언트가 정하지 않음) |
+| `title` | text NOT NULL | 제목(1~200자) |
 | `done` | boolean NOT NULL DEFAULT false | 완료 여부 |
 | `due_date` | date | 마감일, 없으면 NULL |
-| `assignee_id` | integer FK | `assignees.id` 참조, 비울 수 있음 |
-| `position` | integer NOT NULL | 드래그 정렬 순서 |
-| `created_at` | timestamptz NOT NULL | 생성 시각 |
-| `updated_at` | timestamptz NOT NULL | 수정 시각 |
+| `assignee_id` | integer FK | `assignees.id`, 비울 수 있음(내 담당자만 가능) |
+| `position` | integer NOT NULL | 드래그 정렬 순서(트리거가 사용자별 맨 아래로 부여) |
+| `created_at` / `updated_at` | timestamptz | 생성·수정 시각(수정 시각은 트리거가 갱신) |
 
-- 담당자 삭제 시 할 일은 남기고 `assignee_id`만 비운다(`ON DELETE SET NULL`).
-- 인덱스: `position`, `due_date`, `assignee_id`.
+**RLS 정책**: 두 표 모두 RLS를 켜고(FORCE 포함) `authenticated` 역할에게만 SELECT/INSERT/UPDATE/DELETE를 허용하며, 모든 정책이 `owner_id = auth.uid()`를 요구한다. 할 일의 INSERT/UPDATE는 `assignee_id`가 내 담당자일 때만 허용한다. `anon`(로그인 안 함)에는 권한이 없다.
+
+- 담당자 삭제 시 할 일은 남기고 `assignee_id`만 비운다(`ON DELETE SET NULL`). 사용자 삭제 시 그 사용자의 데이터도 지운다(`ON DELETE CASCADE`).
 - 마감 임박 여부는 저장하지 않고 `due_date`를 오늘과 비교해 계산한다.
-- 칸반(상태 칼럼 이동)을 하기로 하면 `status` 열을 추가한다.
 
 ## 5. 비기능 요구사항
-- **저장소**: Supabase(PostgreSQL, 무료 플랜). Express 서버만 DB에 접속하고 브라우저는 서버 API만 호출한다. 연결 문자열(`DATABASE_URL`, 비밀번호 포함)은 서버 `.env`에만 두며 브라우저 코드나 Git에 절대 노출하지 않는다. 상세 근거는 [선택-근거.md](선택-근거.md) 참고.
-- **비용**: 무료 오픈소스 도구만 사용.
-- **보안/설정**: 비밀값·설정값은 `.env`에 두고 `.gitignore`에 등록한다. 대신 `.env.example`을 제공한다.
-- **인증**: 로그인은 직접 구현하지 않고 검증된 라이브러리(Passport, express-session, bcryptjs)를 쓴다. 비밀번호는 해시로만 저장하고, 로그인·가입에는 시도 횟수 제한(express-rate-limit)을 둔다. 세션 서명용 `SESSION_SECRET`은 `.env`에 둔다. 클라우드 이전(2단계) 후에는 Supabase Auth도 후보다.
+- **저장소**: Supabase(무료 플랜). 브라우저는 Express 서버 API(`/api`)만 호출하고 Supabase를 직접 호출하지 않는다. Supabase 주소와 공개용(anon/publishable) 키는 서버 `.env`에만 둔다. 상세 근거는 [선택-근거.md](선택-근거.md) 참고.
+- **비용**: 무료 오픈소스/무료 플랜 도구만 사용.
+- **보안/설정**: 비밀값·설정값은 `.env`에 두고 `.gitignore`에 등록한다. 대신 `.env.example`을 제공한다. 서버는 `service_role`/`secret` 키가 설정되면 시작을 거부한다.
+- **인증**: Supabase Auth(검증된 서비스)를 쓴다. 가입·로그인에는 시도 횟수 제한(express-rate-limit)을 둔다.
 - **환경**: 로컬 실행(localhost), Windows 지원.
 
 ## 6. 기술 스택 (확정)
-- 백엔드: Node.js + Express
-- DB: Supabase(PostgreSQL), 서버에서 `pg`로 직접 연결. 세션 저장소는 `connect-pg-simple`
+- 백엔드: Node.js + Express, `@supabase/supabase-js`(사용자 토큰으로 호출), `cookie-parser`
+- DB·인증: Supabase(PostgreSQL + Auth + RLS)
 - 프론트엔드: React + Vite
 - 드래그 앤 드롭: dnd-kit
-- 로그인: Passport(passport-local) + express-session, 비밀번호 해시 bcryptjs, 시도 제한 express-rate-limit
-- 설정: dotenv
+- 시도 제한: express-rate-limit, 설정: dotenv
 
 **폴더 구조**
 ```
 todo/
-├─ server/   Express API + Supabase(PostgreSQL) (schema.sql, db.js, index.js)
-├─ client/   React + Vite 화면
+├─ server/     Express API (index.js, supabase.js, check-supabase.js)
+├─ client/     React + Vite 화면 (/api만 호출)
+├─ supabase/   schema.sql (표·RLS 정책, 대시보드에서 1회 실행)
 └─ package.json  (두 프로젝트를 함께 실행하는 스크립트)
 ```
 
 ## 7. 화면 구성 (초안)
-- 로그인 화면: 로그인 / 회원가입 탭
-- 상단: 내 이름·로그아웃, 검색창, 담당자 필터("내 할 일" 포함), 내 색상 변경
+- 로그인 화면: 로그인 / 회원가입 탭(이메일·비밀번호)
+- 상단: 내 이메일·로그아웃, 검색창, 담당자 필터
 - 입력 영역: 제목 / 담당자 선택 / 마감일 / 추가 버튼
+- 담당자 관리: 이름·색상으로 추가, 삭제
 - 목록 영역: 드래그 가능한 항목 (체크박스, 제목, 담당자 색상, 마감 배지, 삭제 버튼)
 
 ## 8. 범위 제외 (현재 버전)
-- 비밀번호 찾기·이메일 인증·소셜 로그인, 관리자 기능, 클라우드 동기화(2단계에서 검토), 알림(푸시/이메일), 모바일 앱
+- 비밀번호 찾기, 소셜 로그인, 관리자 기능, 사용자 간 할 일 공유·넘기기, 알림(푸시/이메일), 모바일 앱
 
 ## 9. 성공 기준
 - 앱을 종료 후 재실행해도 할 일, 순서, 완료 상태, 담당자 색상이 유지된다.
 - 4개 CRUD 기능과 4개 추가 기능이 모두 동작한다.
 - 저장소에 비밀값이 커밋되지 않는다.
 - 로그인하지 않으면 할 일을 볼 수도 없다.
-- 다른 사람이 맡은 할 일은 화면에서도 서버 요청으로도 수정·삭제·이동할 수 없다.
+- 다른 사용자의 할 일은 화면에서도, 서버 요청으로도, 공개 키로 Supabase를 직접 호출해도 조회·수정·삭제할 수 없다(RLS).
+- 화면 번들에 Supabase 주소·키가 없고, 서버는 `service_role` 키 없이 동작한다.
 
 ## 10. 열린 질문
 - 마감 임박 기준을 며칠로 할지 (기본 2일)
 - 드래그 앤 드롭 대상: 단순 순서 변경만 할지, 칸반 형태(상태 칼럼)까지 갈지
-- ~~백엔드 언어~~: Node.js + Express로 확정
+- 이메일 확인(Confirm email)을 켤지 — 개발 중에는 끄는 것을 권장
 - 무료 플랜의 비활성 일시 정지 정책 대응 방법
-- 기존 SQLite 데이터를 옮길지 여부(현재 로컬 데이터는 없음)

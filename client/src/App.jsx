@@ -12,9 +12,16 @@ export default function App() {
     api.me().then(setMe, () => setMe(null));
   }, []);
 
-  const authenticate = async (mode, username, password) => {
-    const user = mode === 'register' ? await api.register(username, password) : await api.login(username, password);
-    setMe(user);
+  // 가입 직후 이메일 확인이 필요하면 안내 문구를 돌려준다.
+  const authenticate = async (mode, email, password) => {
+    if (mode === 'register') {
+      const result = await api.register(email, password);
+      if (result.confirmEmail) return { notice: result.message };
+      setMe(result);
+      return {};
+    }
+    setMe(await api.login(email, password));
+    return {};
   };
 
   const logout = async () => {
@@ -27,5 +34,5 @@ export default function App() {
 
   if (me === undefined) return null;
   if (me === null) return <AuthForm onSubmit={authenticate} />;
-  return <Board me={me} onLogout={logout} onMeChange={setMe} />;
+  return <Board me={me} onLogout={logout} />;
 }

@@ -114,3 +114,9 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
 .todo.locked { opacity: 0.8; }
 .todo.locked .title { color: var(--muted); }
 .claim { padding: 4px 10px; font-size: 13px; border-color: var(--accent); color: var(--accent); }
+
+/* 담당자 관리(내 담당자) / 안내 문구 */
+.assignees { display: block; }
+.assignees .chips { margin-bottom: 10px; }
+.who .muted { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.notice { padding: 10px 12px; border-radius: 8px; background: #e7f5ff; color: #1864ab; border: 1px solid #74c0fc; font-size: 14px; }
