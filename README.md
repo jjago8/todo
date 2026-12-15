@@ -15,6 +15,7 @@ React(Vite) + Express + Supabase(Auth·PostgreSQL)로 만든 개인용 할 일 �
 
 - **클라우드 전환**: 로컬 SQLite로 만들었던 앱을 Supabase(클라우드 PostgreSQL + Auth)로 옮겨, 로그인부터 CRUD·드래그 정렬까지 그대로 동작하는 모습
 - **해킹 공격 시연**: 다른 계정의 로그인 토큰과 공개(anon) 키로 Supabase를 백엔드 없이 직접 공격해 봐도, RLS 정책이 남의 할 일 조회·수정·삭제·위조 삽입을 전부 막는 모습
+- **RLS 재점검**: `npm run check-supabase`로 로그인하지 않은 접근(anon)이 `todos`·`assignees`·`reorder_todos` 전부에서 여전히 거부되는지 다시 확인함
 
 ## 구조(보안 원칙)
 
