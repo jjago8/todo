@@ -1,11 +1,11 @@
 # PRD: Todo 앱
 
 ## 1. 개요
-내 컴퓨터에서 실행되는 Todo(할 일) 앱. 데이터는 로컬 무료 DB(SQLite)에 저장되어 앱을 껐다 켜도 유지된다.
+내 컴퓨터에서 실행되는 Todo(할 일) 앱. 데이터는 클라우드 DB(Supabase 무료 플랜의 PostgreSQL)에 저장되어 앱을 껐다 켜도 유지된다.
 
 **단계 계획**
-- **1단계(현재)**: 로컬 SQLite로 먼저 완성한다.
-- **2단계(이후)**: 클라우드 DB(Supabase)로 이전한다. 이전 계획은 [선택-근거.md](선택-근거.md)의 "7. 2단계" 참고.
+- **1단계(완료)**: 로컬 SQLite로 기능을 먼저 완성했다.
+- **2단계(진행 중)**: DB를 Supabase(PostgreSQL)로 바꿨다. 선택 근거와 연결 방식은 [선택-근거.md](선택-근거.md)의 "7. 2단계" 참고.
 
 ## 2. 목표
 - 할 일을 빠르게 추가·조회·완료·삭제할 수 있다.
@@ -44,38 +44,41 @@
 - **맡기기**: 할 일을 만들 때 담당자를 고를 수 있고, 기본값은 나다. 다른 사람을 고르면 그 사람 할 일이 되어 이후 내가 수정할 수 없다. 내 할 일의 담당자를 다른 사람으로 바꾸는 것도 같은 방식이다.
 - 권한은 서버에서 확인한다(화면의 버튼 숨김은 편의일 뿐이다).
 
-## 4. 데이터 모델 (SQLite 기준)
+## 4. 데이터 모델 (PostgreSQL / Supabase 기준)
+표 정의는 [server/schema.sql](server/schema.sql)이며, 서버를 시작할 때 없는 표를 자동으로 만든다. 아래 타입은 PostgreSQL 기준이다(`integer`는 자동 증가 identity, `text`, `boolean`, `date`, `timestamptz`).
 담당자(`assignees`) 1명이 할 일(`todos`) 여러 개를 맡는 1:N 관계다.
 
 **users** (사용자)
 | 열 | 타입 | 설명 |
 |---|---|---|
 | `id` | INTEGER PK | 자동 증가 |
-| `username` | TEXT UNIQUE NOT NULL | 로그인 아이디 |
-| `password_hash` | TEXT NOT NULL | bcrypt 해시(평문 비밀번호는 저장하지 않음) |
-| `created_at` | TEXT NOT NULL | 가입 시각 |
+| `username` | text UNIQUE NOT NULL | 로그인 아이디 |
+| `password_hash` | text NOT NULL | bcrypt 해시(평문 비밀번호는 저장하지 않음) |
+| `created_at` | timestamptz NOT NULL | 가입 시각 |
 
-**sessions** (로그인 세션): `sid` PK, `sess`(세션 데이터), `expires`(만료 시각). 서버 재시작 후에도 로그인을 유지하려고 DB에 저장한다.
+**session** (로그인 세션, connect-pg-simple 형식): `sid` PK, `sess`(json), `expire`(만료 시각). 서버를 다시 시작해도 로그인을 유지하려고 DB에 저장한다.
+
+**보안**: 네 표 모두 RLS(행 수준 보안)를 켜고 정책은 만들지 않는다. Supabase는 `public` 표를 공개 Data API(anon 키)로 노출하므로, 이렇게 하지 않으면 `password_hash`까지 누구나 읽을 수 있다. 서버는 DB 계정으로 직접 접속하므로 영향을 받지 않는다.
 
 **assignees** (담당자 = 사용자의 프로필)
 | 열 | 타입 | 설명 |
 |---|---|---|
 | `id` | INTEGER PK | 자동 증가 |
-| `name` | TEXT UNIQUE NOT NULL | 담당자 이름 |
-| `color` | TEXT NOT NULL | 색상 코드(예: `#FF6B6B`) |
-| `user_id` | INTEGER FK UNIQUE | 프로필의 주인(`users.id`). 비어 있으면 주인 없는 담당자 |
+| `name` | text UNIQUE NOT NULL | 담당자 이름 |
+| `color` | text NOT NULL | 색상 코드(예: `#FF6B6B`) |
+| `user_id` | integer FK UNIQUE | 프로필의 주인(`users.id`). 비어 있으면 주인 없는 담당자 |
 
 **todos** (할 일)
 | 열 | 타입 | 설명 |
 |---|---|---|
 | `id` | INTEGER PK | 자동 증가 |
-| `title` | TEXT NOT NULL | 제목 |
-| `done` | INTEGER NOT NULL DEFAULT 0 | 0 미완료 / 1 완료 |
-| `due_date` | TEXT | 마감일 `YYYY-MM-DD`, 없으면 NULL |
-| `assignee_id` | INTEGER FK | `assignees.id` 참조, 비울 수 있음 |
-| `position` | INTEGER NOT NULL | 드래그 정렬 순서 |
-| `created_at` | TEXT NOT NULL | 생성 시각 |
-| `updated_at` | TEXT NOT NULL | 수정 시각 |
+| `title` | text NOT NULL | 제목 |
+| `done` | boolean NOT NULL DEFAULT false | 완료 여부 |
+| `due_date` | date | 마감일, 없으면 NULL |
+| `assignee_id` | integer FK | `assignees.id` 참조, 비울 수 있음 |
+| `position` | integer NOT NULL | 드래그 정렬 순서 |
+| `created_at` | timestamptz NOT NULL | 생성 시각 |
+| `updated_at` | timestamptz NOT NULL | 수정 시각 |
 
 - 담당자 삭제 시 할 일은 남기고 `assignee_id`만 비운다(`ON DELETE SET NULL`).
 - 인덱스: `position`, `due_date`, `assignee_id`.
@@ -83,7 +86,7 @@
 - 칸반(상태 칼럼 이동)을 하기로 하면 `status` 열을 추가한다.
 
 ## 5. 비기능 요구사항
-- **저장소**: 로컬 SQLite (파일 하나, 설치 불필요). DB 파일 경로는 `.env`로 지정하고 DB 파일은 `.gitignore`에 등록한다. 상세 근거는 [선택-근거.md](선택-근거.md) 참고.
+- **저장소**: Supabase(PostgreSQL, 무료 플랜). Express 서버만 DB에 접속하고 브라우저는 서버 API만 호출한다. 연결 문자열(`DATABASE_URL`, 비밀번호 포함)은 서버 `.env`에만 두며 브라우저 코드나 Git에 절대 노출하지 않는다. 상세 근거는 [선택-근거.md](선택-근거.md) 참고.
 - **비용**: 무료 오픈소스 도구만 사용.
 - **보안/설정**: 비밀값·설정값은 `.env`에 두고 `.gitignore`에 등록한다. 대신 `.env.example`을 제공한다.
 - **인증**: 로그인은 직접 구현하지 않고 검증된 라이브러리(Passport, express-session, bcryptjs)를 쓴다. 비밀번호는 해시로만 저장하고, 로그인·가입에는 시도 횟수 제한(express-rate-limit)을 둔다. 세션 서명용 `SESSION_SECRET`은 `.env`에 둔다. 클라우드 이전(2단계) 후에는 Supabase Auth도 후보다.
@@ -91,7 +94,7 @@
 
 ## 6. 기술 스택 (확정)
 - 백엔드: Node.js + Express
-- DB: SQLite (Node 내장 `node:sqlite`) — 1단계 / Supabase — 2단계(이후)
+- DB: Supabase(PostgreSQL), 서버에서 `pg`로 직접 연결. 세션 저장소는 `connect-pg-simple`
 - 프론트엔드: React + Vite
 - 드래그 앤 드롭: dnd-kit
 - 로그인: Passport(passport-local) + express-session, 비밀번호 해시 bcryptjs, 시도 제한 express-rate-limit
@@ -100,7 +103,7 @@
 **폴더 구조**
 ```
 todo/
-├─ server/   Express API + SQLite (schema.sql, db.js, index.js)
+├─ server/   Express API + Supabase(PostgreSQL) (schema.sql, db.js, index.js)
 ├─ client/   React + Vite 화면
 └─ package.json  (두 프로젝트를 함께 실행하는 스크립트)
 ```
@@ -125,4 +128,5 @@ todo/
 - 마감 임박 기준을 며칠로 할지 (기본 2일)
 - 드래그 앤 드롭 대상: 단순 순서 변경만 할지, 칸반 형태(상태 칼럼)까지 갈지
 - ~~백엔드 언어~~: Node.js + Express로 확정
-- 2단계(Supabase 이전) 시점과 기존 SQLite 데이터 이전 방법 (무료 플랜의 비활성 일시 정지 정책 대응 포함)
+- 무료 플랜의 비활성 일시 정지 정책 대응 방법
+- 기존 SQLite 데이터를 옮길지 여부(현재 로컬 데이터는 없음)

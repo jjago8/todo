@@ -8,8 +8,8 @@ import { rateLimit } from 'express-rate-limit';
 import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { db, users, assignees, todos } from './db.js';
-import { createSqliteStore } from './sessionStore.js';
+import connectPgSimple from 'connect-pg-simple';
+import { pool, init, users, assignees, todos } from './db.js';
 
 const isProd = process.env.NODE_ENV === 'production';
 
@@ -60,10 +60,10 @@ function cleanDate(value) {
   return value;
 }
 
-function cleanAssigneeId(value) {
+async function cleanAssigneeId(value) {
   if (value === null || value === undefined || value === '') return null;
   const id = parseId(value);
-  if (!assignees.get(id)) throw new HttpError(400, '존재하지 않는 담당자입니다.');
+  if (!(await assignees.get(id))) throw new HttpError(400, '존재하지 않는 담당자입니다.');
   return id;
 }
 
@@ -92,14 +92,16 @@ function cleanPassword(value) {
   return value;
 }
 
-const isUniqueError = (e) => /UNIQUE/i.test(String(e?.message));
+// PostgreSQL 오류 코드 23505 = 고유값 중복
+const isUniqueError = (e) => e?.code === '23505';
 
 // ---- 세션 + 로그인(Passport) ----
 app.use(
   session({
     name: 'todo.sid',
     secret: process.env.SESSION_SECRET,
-    store: createSqliteStore(db),
+    // 세션은 DB(session 표)에 저장해 서버를 다시 시작해도 로그인이 유지된다.
+    store: new (connectPgSimple(session))({ pool, tableName: 'session', createTableIfMissing: false }),
     resave: false,
     saveUninitialized: false,
     cookie: {
@@ -119,7 +121,7 @@ const DUMMY_HASH = bcrypt.hashSync('dummy-password-for-timing', 12);
 passport.use(
   new LocalStrategy(async (username, password, done) => {
     try {
-      const user = users.getByUsername(username);
+      const user = await users.getByUsername(username);
       const ok = await bcrypt.compare(password, user ? user.password_hash : DUMMY_HASH);
       done(null, user && ok ? user : false);
     } catch (e) {
@@ -129,11 +131,7 @@ passport.use(
 );
 passport.serializeUser((user, done) => done(null, user.id));
 passport.deserializeUser((id, done) => {
-  try {
-    done(null, users.me(id) || false);
-  } catch (e) {
-    done(e);
-  }
+  users.me(id).then((user) => done(null, user || false), done);
 });
 
 const authLimiter = (limit, windowMs) =>
@@ -155,18 +153,22 @@ app.post('/api/auth/register', authLimiter(10, 60 * 60 * 1000), async (req, res,
     const username = cleanUsername(req.body?.username);
     const password = cleanPassword(req.body?.password);
     const color =
-      req.body?.color === undefined ? PALETTE[users.count() % PALETTE.length] : cleanColor(req.body.color);
+      req.body?.color === undefined ? PALETTE[(await users.count()) % PALETTE.length] : cleanColor(req.body.color);
     const hash = await bcrypt.hash(password, 12);
     let userId;
     try {
-      userId = users.register(username, hash, color);
+      userId = await users.register(username, hash, color);
     } catch (e) {
       if (isUniqueError(e)) throw new HttpError(409, '이미 사용 중인 아이디입니다.');
       throw e;
     }
-    req.login({ id: userId }, (err) => {
+    req.login({ id: userId }, async (err) => {
       if (err) return next(err);
-      res.status(201).json(users.me(userId));
+      try {
+        res.status(201).json(await users.me(userId));
+      } catch (e) {
+        next(e);
+      }
     });
   } catch (e) {
     next(e);
@@ -180,9 +182,13 @@ app.post('/api/auth/login', authLimiter(20, 15 * 60 * 1000), (req, res, next) =>
   passport.authenticate('local', (err, user) => {
     if (err) return next(err);
     if (!user) return res.status(401).json({ error: '아이디 또는 비밀번호가 올바르지 않습니다.' });
-    req.login(user, (loginErr) => {
+    req.login(user, async (loginErr) => {
       if (loginErr) return next(loginErr);
-      res.json(users.me(user.id));
+      try {
+        res.json(await users.me(user.id));
+      } catch (e) {
+        next(e);
+      }
     });
   })(req, res, next);
 });
@@ -206,15 +212,15 @@ app.use('/api/assignees', requireAuth);
 app.use('/api/todos', requireAuth);
 
 // ---- 담당자 API ----
-app.get('/api/assignees', (req, res) => {
-  res.json(assignees.list());
+app.get('/api/assignees', async (req, res) => {
+  res.json(await assignees.list());
 });
 
 // 내 담당자 색상만 바꿀 수 있다.
-app.patch('/api/assignees/me', (req, res) => {
+app.patch('/api/assignees/me', async (req, res) => {
   const color = cleanColor(req.body?.color);
-  assignees.setColor(req.user.assignee_id, color);
-  res.json(assignees.get(req.user.assignee_id));
+  await assignees.setColor(req.user.assignee_id, color);
+  res.json(await assignees.get(req.user.assignee_id));
 });
 
 // ---- 할 일 API ----
@@ -225,18 +231,18 @@ app.patch('/api/assignees/me', (req, res) => {
 const ownsTodo = (req, todo) => todo.assignee_user_id === req.user.id;
 const isClaimable = (todo) => todo.assignee_user_id === null || todo.assignee_user_id === undefined;
 
-app.get('/api/todos', (req, res) => {
+app.get('/api/todos', async (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   let assignee = typeof req.query.assignee === 'string' ? req.query.assignee : '';
   if (assignee && assignee !== 'none') assignee = parseId(assignee);
-  res.json(todos.list({ q, assignee }));
+  res.json(await todos.list({ q, assignee }));
 });
 
-app.post('/api/todos', (req, res) => {
+app.post('/api/todos', async (req, res) => {
   const body = req.body ?? {};
   // 담당자를 안 보내면 나로 정한다. 다른 사람을 지정하면 그 사람에게 맡기는 것이다.
-  const assignee_id = 'assignee_id' in body ? cleanAssigneeId(body.assignee_id) : req.user.assignee_id;
-  const created = todos.create({
+  const assignee_id = 'assignee_id' in body ? await cleanAssigneeId(body.assignee_id) : req.user.assignee_id;
+  const created = await todos.create({
     title: cleanTitle(body.title),
     due_date: cleanDate(body.due_date),
     assignee_id,
@@ -246,28 +252,28 @@ app.post('/api/todos', (req, res) => {
 
 // 정렬 순서 저장: 전체 id 목록을 새 순서대로 받는다. (:id 라우트보다 먼저 선언)
 // 끌어서 옮긴 항목(movedId)이 내 것일 때만 허용한다.
-app.put('/api/todos/reorder', (req, res) => {
+app.put('/api/todos/reorder', async (req, res) => {
   const { ids, movedId } = req.body ?? {};
   if (!Array.isArray(ids) || !ids.every((v) => Number.isInteger(v))) {
     throw new HttpError(400, 'ids는 정수 배열이어야 합니다.');
   }
-  const moved = Number.isInteger(movedId) ? todos.get(movedId) : null;
+  const moved = Number.isInteger(movedId) ? await todos.get(movedId) : null;
   if (!moved) throw new HttpError(400, '옮긴 할 일을 알 수 없습니다.');
   if (!ownsTodo(req, moved)) throw new HttpError(403, '내가 맡은 할 일만 옮길 수 있습니다.');
-  const existing = todos.allIds();
+  const existing = await todos.allIds();
   const sameSet =
     ids.length === existing.length &&
     new Set(ids).size === ids.length &&
     existing.every((id) => ids.includes(id));
   if (!sameSet) throw new HttpError(400, '전체 할 일 id 목록이 필요합니다. 새로고침 후 다시 시도하세요.');
-  todos.reorder(ids);
-  res.json(todos.list());
+  await todos.reorder(ids);
+  res.json(await todos.list());
 });
 
-app.patch('/api/todos/:id', (req, res) => {
+app.patch('/api/todos/:id', async (req, res) => {
   const id = parseId(req.params.id);
   const body = req.body ?? {};
-  const current = todos.get(id);
+  const current = await todos.get(id);
   if (!current) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
 
   if (!ownsTodo(req, current)) {
@@ -287,19 +293,19 @@ app.patch('/api/todos/:id', (req, res) => {
   if ('title' in body) fields.title = cleanTitle(body.title);
   if ('done' in body) {
     if (typeof body.done !== 'boolean') throw new HttpError(400, 'done은 true/false여야 합니다.');
-    fields.done = body.done ? 1 : 0;
+    fields.done = body.done;
   }
   if ('due_date' in body) fields.due_date = cleanDate(body.due_date);
-  if ('assignee_id' in body) fields.assignee_id = cleanAssigneeId(body.assignee_id);
-  res.json(todos.update(id, fields));
+  if ('assignee_id' in body) fields.assignee_id = await cleanAssigneeId(body.assignee_id);
+  res.json(await todos.update(id, fields));
 });
 
-app.delete('/api/todos/:id', (req, res) => {
+app.delete('/api/todos/:id', async (req, res) => {
   const id = parseId(req.params.id);
-  const current = todos.get(id);
+  const current = await todos.get(id);
   if (!current) throw new HttpError(404, '할 일을 찾을 수 없습니다.');
   if (!ownsTodo(req, current)) throw new HttpError(403, '내가 맡은 할 일만 삭제할 수 있습니다.');
-  todos.remove(id);
+  await todos.remove(id);
   res.status(204).end();
 });
 
@@ -321,6 +327,14 @@ app.use((err, req, res, next) => {
   console.error(err);
   res.status(500).json({ error: '서버 오류가 발생했습니다.' });
 });
+
+try {
+  await init();
+} catch (e) {
+  console.error('DB에 연결하거나 표를 만들지 못했습니다:', e.message);
+  console.error('DATABASE_URL(비밀번호 포함), 네트워크, Supabase 프로젝트 상태를 확인하세요.');
+  process.exit(1);
+}
 
 const port = Number(process.env.PORT) || 3001;
 app.listen(port, '127.0.0.1', () => {
